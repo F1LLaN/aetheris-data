@@ -1,9 +1,16 @@
+
 name: Publish AETHERIS launcher update metadata
 
 "on":
   release:
     types: [published]
+
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag, например v0.9.3"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,6 +22,7 @@ concurrency:
 jobs:
   publish-update-metadata:
     runs-on: ubuntu-latest
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -33,16 +41,26 @@ jobs:
       - name: Download launcher EXE from this release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
+          set -euo pipefail
+
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "Release tag is empty."
+            exit 1
+          fi
+
           mkdir -p release-assets
-          gh release download "${{ github.event.release.tag_name }}" \
-            --repo "${{ github.repository }}" \
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
             --pattern "Aetheris.Launcher.*.exe" \
             --dir release-assets
 
           count="$(find release-assets -maxdepth 1 -type f -name '*.exe' | wc -l)"
+
           if [ "$count" -ne 1 ]; then
-            echo "Expected exactly one Aetheris Launcher EXE in the release."
+            echo "Expected exactly one launcher EXE."
             find release-assets -maxdepth 1 -type f -print
             exit 1
           fi
@@ -51,38 +69,55 @@ jobs:
         env:
           SIGNING_KEY_B64: ${{ secrets.AETHERIS_UPDATE_PRIVATE_KEY_B64 }}
         run: |
+          set -euo pipefail
+
           if [ -z "$SIGNING_KEY_B64" ]; then
-            echo "Missing repository secret AETHERIS_UPDATE_PRIVATE_KEY_B64."
+            echo "Missing AETHERIS_UPDATE_PRIVATE_KEY_B64."
             exit 1
           fi
+
           python - <<'PY'
-          import base64, os
+          import base64
+          import os
           from pathlib import Path
-          raw = base64.b64decode(os.environ["SIGNING_KEY_B64"], validate=True)
+
+          raw = base64.b64decode(
+              os.environ["SIGNING_KEY_B64"],
+              validate=True
+          )
+
           if not raw.startswith(b"-----BEGIN ") or b"PRIVATE KEY-----" not in raw[:100]:
-              raise SystemExit("Secret does not look like a PEM private key.")
+              raise SystemExit("Invalid PEM private key.")
+
           path = Path("launcher_signing_private.pem")
           path.write_bytes(raw)
-          try:
-              path.chmod(0o600)
-          except OSError:
-              pass
+          path.chmod(0o600)
+
+          print("Signing key prepared successfully.")
           PY
 
       - name: Sign metadata for the published release
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
-          tag="${{ github.event.release.tag_name }}"
-          version="${tag#v}"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag must look like vX.Y.Z (for example v0.9.4)."
+          set -euo pipefail
+
+          tag="$RELEASE_TAG"
+
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must look like v0.9.4."
             exit 1
           fi
 
+          version="${tag#v}"
+
           exe="$(find release-assets -maxdepth 1 -type f -name '*.exe' -print -quit)"
           asset_name="$(basename "$exe")"
+
           asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${asset_name}"
 
           rm -f launcher_update.json
+
           python sign_launcher_release.py \
             --exe "$exe" \
             --version "$version" \
@@ -91,14 +126,25 @@ jobs:
             --output launcher_update.json
 
       - name: Publish launcher_update.json to main
+        if: success()
         run: |
+          set -euo pipefail
+
           rm -f launcher_signing_private.pem
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
           git add launcher_update.json
+
           if git diff --cached --quiet; then
             echo "No metadata changes to publish."
             exit 0
           fi
-          git commit -m "Publish launcher update metadata for ${{ github.event.release.tag_name }}"
+
+          git commit -m "Publish launcher update metadata"
           git push origin HEAD:main
+
+      - name: Remove signing key
+        if: always()
+        run: rm -f launcher_signing_private.pem
