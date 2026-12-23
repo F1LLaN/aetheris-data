@@ -1,6 +1,6 @@
 name: Publish AETHERIS launcher update metadata
 
-on:
+"on":
   release:
     types: [published]
 
